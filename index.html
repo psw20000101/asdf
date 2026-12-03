@@ -1,0 +1,482 @@
+
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI SECURITY SCANNER</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: #07111f;
+  color: white;
+  font-family: Arial, sans-serif;
+  text-align: center;
+}
+
+header {
+  padding: 20px;
+  background: #101f32;
+  border-bottom: 2px solid #00bfff;
+}
+
+h1 {
+  margin: 5px;
+  letter-spacing: 3px;
+}
+
+main {
+  max-width: 950px;
+  margin: auto;
+  padding: 20px;
+}
+
+.camera {
+  position: relative;
+  width: 100%;
+  background: black;
+  border: 4px solid #00bfff;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+video, canvas {
+  display: block;
+  width: 100%;
+}
+
+video {
+  transform: scaleX(-1);
+}
+
+canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  pointer-events: none;
+}
+
+#status {
+  font-size: 27px;
+  font-weight: bold;
+  padding: 20px;
+  background: #102d40;
+  margin: 15px 0;
+  border-radius: 10px;
+}
+
+.controls {
+  padding: 15px;
+  background: #102033;
+  border-radius: 12px;
+}
+
+button, input {
+  padding: 12px;
+  font-size: 17px;
+  border-radius: 7px;
+  border: none;
+  margin: 5px;
+}
+
+button {
+  cursor: pointer;
+  background: #007db5;
+  color: white;
+  font-weight: bold;
+}
+
+button:hover {
+  background: #00aaff;
+}
+
+input {
+  width: 75px;
+  text-align: center;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin: 15px 0;
+}
+
+.stat {
+  background: #14263a;
+  padding: 18px 5px;
+  border-radius: 10px;
+}
+
+.stat strong {
+  display: block;
+  font-size: 30px;
+  color: #00c8ff;
+}
+
+#history {
+  background: #102033;
+  padding: 15px;
+  border-radius: 10px;
+  text-align: left;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+body.alarm {
+  animation: flash .3s infinite alternate;
+}
+
+body.alarm #status {
+  background: #b00000;
+  color: white;
+  font-size: 32px;
+  animation: statusFlash .3s infinite alternate;
+}
+
+body.alarm .camera {
+  border-color: red;
+  box-shadow: 0 0 30px red;
+}
+
+@keyframes flash {
+  from { background: #240000; }
+  to { background: #a00000; }
+}
+
+@keyframes statusFlash {
+  from { background: #650000; }
+  to { background: #ed0000; }
+}
+
+.safe #status {
+  border: 1px solid #00ff88;
+}
+
+@media(max-width: 550px) {
+  .stats { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+<h1>🛂 AI SECURITY SCANNER</h1>
+<p>INTELLIGENT DETECTION SYSTEM</p>
+</header>
+
+<main>
+
+<div class="camera">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="status">시스템 대기 중</div>
+
+<div class="controls">
+  <p>경보 발생 확률 (%)</p>
+  <input id="probability" type="number"
+         min="0" max="100" value="30">
+
+  <p>
+    <button onclick="startSystem()">▶ 시스템 시작</button>
+    <button onclick="stopSystem()">■ 시스템 정지</button>
+    <button onclick="resetStats()">통계 초기화</button>
+  </p>
+</div>
+
+<div class="stats">
+  <div class="stat">
+    <strong id="people">0</strong>
+    입장 인원
+  </div>
+
+  <div class="stat">
+    <strong id="alarms">0</strong>
+    경보 횟수
+  </div>
+
+  <div class="stat">
+    <strong id="passes">0</strong>
+    정상 통과
+  </div>
+</div>
+
+<h3>📋 검사 기록</h3>
+<div id="history">검사 기록이 없습니다.</div>
+
+</main>
+
+<script>
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const statusText = document.getElementById("status");
+
+let model = null;
+let stream = null;
+let running = false;
+let personPresent = false;
+let lastSeen = 0;
+
+let peopleCount = 0;
+let alarmCount = 0;
+let passCount = 0;
+
+let audioContext = null;
+let alarmTimer = null;
+let scanLoop = false;
+
+const DETECT_THRESHOLD = 0.45;
+const RESET_DELAY = 1000;
+
+function addLog(message) {
+  const history = document.getElementById("history");
+  const p = document.createElement("p");
+
+  p.textContent =
+    new Date().toLocaleTimeString() + " | " + message;
+
+  history.prepend(p);
+}
+
+function updateStats() {
+  document.getElementById("people").textContent =
+    peopleCount;
+
+  document.getElementById("alarms").textContent =
+    alarmCount;
+
+  document.getElementById("passes").textContent =
+    passCount;
+}
+
+async function startSystem() {
+  if (running) return;
+
+  try {
+    statusText.textContent = "카메라 연결 중...";
+
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 }
+      },
+      audio: false
+    });
+
+    video.srcObject = stream;
+    await video.play();
+
+    statusText.textContent = "AI 모델 로딩 중...";
+
+    model = await cocoSsd.load({
+      base: "lite_mobilenet_v2"
+    });
+
+    audioContext = new (
+      window.AudioContext || window.webkitAudioContext
+    )();
+
+    await audioContext.resume();
+
+    running = true;
+    scanLoop = false;
+
+    statusText.textContent = "🟢 사람 감지 대기 중";
+    document.body.className = "safe";
+
+    detectPeople();
+
+  } catch (error) {
+    statusText.textContent = "시작 실패: " + error.message;
+    stopSystem();
+  }
+}
+
+async function detectPeople() {
+  if (scanLoop) return;
+  scanLoop = true;
+
+  while (running) {
+    if (video.readyState >= 2) {
+      try {
+        const predictions = await model.detect(video);
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const persons = predictions.filter(item =>
+          item.class === "person" &&
+          item.score >= DETECT_THRESHOLD
+        );
+
+        const now = Date.now();
+
+        persons.forEach(person => {
+          const [x, y, w, h] = person.bbox;
+
+          ctx.strokeStyle = "#00ff66";
+          ctx.lineWidth = 4;
+          ctx.strokeRect(x, y, w, h);
+
+          ctx.fillStyle = "#00ff66";
+          ctx.font = "18px Arial";
+          ctx.fillText(
+            "PERSON " + Math.round(person.score * 100) + "%",
+            x, Math.max(20, y - 8)
+          );
+        });
+
+        if (persons.length > 0) {
+          lastSeen = now;
+
+          if (!personPresent) {
+            personPresent = true;
+            peopleCount++;
+            updateStats();
+            checkSecurity();
+          }
+        }
+
+        else if (
+          personPresent &&
+          now - lastSeen > RESET_DELAY
+        ) {
+          personPresent = false;
+          document.body.className = "safe";
+          stopAlarm();
+
+          statusText.textContent =
+            "🟢 다음 사람 감지 대기 중";
+        }
+
+      } catch (error) {
+        console.error(error);
+      }
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
+  scanLoop = false;
+}
+
+function checkSecurity() {
+  const value = Number(
+    document.getElementById("probability").value
+  );
+
+  const probability = Math.max(
+    0, Math.min(100, Number.isFinite(value) ? value : 30)
+  );
+
+  const alarm = Math.random() * 100 < probability;
+
+  if (alarm) {
+    alarmCount++;
+    updateStats();
+
+    document.body.className = "alarm";
+    statusText.textContent =
+      "🚨 SECURITY ALERT! 경보 발생!";
+
+    addLog("🚨 경보 발생");
+    playAlarm();
+  }
+
+  else {
+    passCount++;
+    updateStats();
+
+    document.body.className = "safe";
+    statusText.textContent =
+      "✅ 검사 완료 - 정상 통과";
+
+    addLog("✅ 정상 통과");
+  }
+}
+
+function playAlarm() {
+  stopAlarm();
+
+  if (!audioContext) return;
+
+  function beep() {
+    if (!audioContext || audioContext.state !== "running") return;
+
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+
+    const start = audioContext.currentTime;
+
+    oscillator.type = "square";
+    oscillator.frequency.setValueAtTime(880, start);
+    oscillator.frequency.setValueAtTime(1200, start + 0.15);
+    oscillator.frequency.setValueAtTime(880, start + 0.3);
+
+    gain.gain.setValueAtTime(0.12, start);
+    gain.gain.setValueAtTime(0, start + 0.38);
+
+    oscillator.connect(gain);
+    gain.connect(audioContext.destination);
+
+    oscillator.start(start);
+    oscillator.stop(start + 0.4);
+  }
+
+  beep();
+  alarmTimer = setInterval(beep, 550);
+}
+
+function stopAlarm() {
+  if (alarmTimer) {
+    clearInterval(alarmTimer);
+    alarmTimer = null;
+  }
+}
+
+function stopSystem() {
+  running = false;
+  scanLoop = false;
+  personPresent = false;
+
+  stopAlarm();
+
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  video.srcObject = null;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  document.body.className = "safe";
+  statusText.textContent = "시스템 정지됨";
+}
+
+function resetStats() {
+  peopleCount = 0;
+  alarmCount = 0;
+  passCount = 0;
+  updateStats();
+  document.getElementById("history").textContent =
+    "검사 기록이 없습니다.";
+}
+</script>
+
+</body>
+</html>
